@@ -1,0 +1,1480 @@
+--[[
+  NFT VAULT for the Commodiesel 75 (needs an NFT Expansion)
+
+  A vault for NFT items. Open LISTEN and every fish or manifest item dropped in the
+  NFT hopper becomes a private key, stored in KEYS_FILE (one key per line). Keys
+  are never drawn on screen: whoever has a key can take the item.
+
+  CONTROLS   Up/Down or W/S (or joystick)  move
+             Enter / Space (or A)          choose
+             Escape / Backspace (or B)     back, or stop a bulk job
+  Menu: ITEMS        your items: info, public key, take one out
+        LISTEN       turn items dropped in the hopper into keys
+        CLAIM        make keys someone gave you yours: one key, a keys file, or
+                     renew all your own keys (new secret keys, old ones stop working)
+        REDEEM       take items out: one key, a keys file, or everything you own
+        LOOK UP KEY  info or public key of any key
+        SYNC VAULT   add vault items missing from your keys file, and move keys
+                     that are no longer in your vault to OLD_FILE
+  File names and keys are typed in the terminal; the terminal is wiped right after.
+
+  A keys file has one key per line; anything after the key is ignored, as are empty
+  lines and lines starting with # or --. Anyone at this computer can `read` files.
+]]
+
+local CONFIG = {
+	KEYS_FILE = "keys.txt",     -- your keys, one per line
+	OLD_FILE = "keys_old.txt",  -- keys that stopped working are moved here, never deleted
+	OLD_NAME = "nft_keys.txt",  -- the keys file of earlier versions: moved over on first run
+	REDEEM_GAP = 0.5,           -- seconds between items coming out in a bulk redeem
+	CLAIM_GAP = 0.2,            -- seconds between claims in a bulk claim
+	SLIDE = 0.45,               -- selection slide speed (0-1 per frame; 1 = no animation)
+	SOUND = true,               -- sound effects on or off
+	VOLUME = 0.25,              -- sound effect volume (0-1)
+	-- theme (palette numbers): graphite with a violet accent
+	BG = 0x01,       -- background            #1A1A1A
+	HEAD = 0x14,     -- header                #262626
+	SURF = 0x18,     -- cards                 #2D2D2D
+	LINE = 0x04,     -- divider lines, tracks #444444
+	ACCENT = 0xc1,   -- violet accent         #8F4DFF
+	PILL = 0xc5,     -- selection             #7445CC
+	TEXT = 0x0f,     -- white
+	MUTED = 0x09,    -- secondary text        #999999
+	GOOD = 0x71,     -- green                 #5CFF4D
+	BAD = 0x21,      -- red                   #FF4D4D
+	WARN = 0x41,     -- amber                 #FFC24D
+	KEY = 0x91,      -- public key text, cyan #4DEDFF
+}
+
+os.turbo(60)
+
+------------------------------------------------------------------------
+-- FRAMEBUFFER: the whole 100 x 82 screen as pixels, in 20 sprites
+--
+-- Two limits shape it (both found by testing):
+--   * only 101 sprites may exist (the 102nd silently deletes the oldest), so text,
+--     backgrounds and anything made of many parts must be pixels, not sprites;
+--   * Lua is VERY slow on the Commodiesel (50 loop iterations or function calls
+--     per second per turbo point, measured: 50 per frame at turbo 60), so pixels must
+--     never be drawn one by one in Lua. All bulk work here goes through built-in
+--     functions (table.move, table.create, texture:SetPixels), which cost one step
+--     however many pixels they move.
+--
+-- The screen is 20 columns, each a 5 x 82 texture. In a 5-wide column a block of
+-- rows is ONE contiguous run of the pixel list, so a 5 x N picture is drawn with a
+-- single table.move. Lay graphics out on this 5-pixel column grid (column i covers
+-- x = 5*i .. 5*i+4): tiles, cells and text characters are all 5 pixels wide.
+--
+-- Paste this block near the top of a program, or save it as a module file and add
+-- `return FB` at the end.
+--
+--   FB.init(bg, z)              create (bg = colour, z = zindex, default -10: behind sprites)
+--   FB.block(col, y, px, rows)  draw a 5-wide picture (row by row, `rows` rows; 0 is a
+--                               real colour here: transparent shows the graphicsbg)
+--   FB.fill(c0, c1, y, h, c)    fill columns c0..c1, rows y..y+h-1, with colour c
+--   FB.clear(c)                 whole screen
+--   FB.text(s, col, y, fg, bg, skipSpaces)  small text, one character per column (5 px
+--                               pitch, at most 20 characters per line; about one CPU step
+--                               per character). skipSpaces: do not draw spaces, for text
+--                               on a background just filled with bg. Returns the next column
+--   FB.textCenter(s, y, fg, bg) centred; returns the start column
+--   FB.glyph(ch, fg, bg)        the 5 x 5 picture of one character (cached)
+--   FB.defineGlyph(ch, lit)     add a character (an icon on "\1" ... "\31"): lit = the
+--                               lit cell indexes, row * 5 + column + 1 (1-25)
+--   FB.bigText(s, x, y, fg, k, z) big text as SPRITES (one per character, scaled k):
+--                               returns { destroy = function } ; use for titles only
+--   FB.pset(x, y, c)            one pixel (fine for a few; never for areas)
+--   FB.present()                send this frame's changes to the screen: call ONCE
+--                               per frame, after drawing (a second SetPixels on the
+--                               same texture in one frame stalls a frame)
+--   FB.destroy()
+------------------------------------------------------------------------
+local FB = { W = 100, H = 82, COLS = 20 }
+do
+	local H = 82
+	local N = 5 * H
+	local cols = {}   -- [0..19] = { tex, spr, px, lo, hi } ; lo..hi = changed rows
+	local dirty = {}  -- columns changed this frame
+	local solid = {}  -- [colour] = a column's worth of that colour, for fills
+
+	local function solidOf(c)
+		local s = solid[c]
+		if not s then
+			s = table.create(N, c)
+			solid[c] = s
+		end
+		return s
+	end
+
+	function FB.init(bg, z)
+		for i = 0, 19 do
+			local px = table.create(N, bg)
+			local tex = texture.new(vector2.new(5, H), px)
+			local spr = sprite.new(tex, vector2.new(5, H), vector2.new(i * 5, 0))
+			spr.zindex = z or -10
+			cols[i] = { tex = tex, spr = spr, px = px }
+		end
+	end
+
+	local function mark(col, i, r0, r1)
+		if col.lo == nil then
+			col.lo, col.hi = r0, r1
+			dirty[#dirty + 1] = i
+		else
+			if r0 < col.lo then col.lo = r0 end
+			if r1 > col.hi then col.hi = r1 end
+		end
+	end
+
+	function FB.block(i, y, px, rows)
+		local col = cols[i]
+		if not col or y < 0 or y + rows > H then return end
+		table.move(px, 1, rows * 5, y * 5 + 1, col.px)
+		mark(col, i, y, y + rows - 1)
+	end
+
+	function FB.fill(c0, c1, y, h, c)
+		local src = solidOf(c)
+		local n, at, y1 = h * 5, y * 5 + 1, y + h - 1
+		for i = c0, c1 do
+			local col = cols[i]
+			table.move(src, 1, n, at, col.px)
+			-- change tracking, inlined: this loop runs for every column of every fill
+			if col.lo == nil then
+				col.lo, col.hi = y, y1
+				dirty[#dirty + 1] = i
+			else
+				if y < col.lo then col.lo = y end
+				if y1 > col.hi then col.hi = y1 end
+			end
+		end
+	end
+
+	function FB.clear(c)
+		FB.fill(0, 19, 0, H, c)
+	end
+
+	function FB.pset(x, y, c)
+		local i = x // 5
+		local col = cols[i]
+		if not col or y < 0 or y >= H then return end
+		col.px[y * 5 + x % 5 + 1] = c
+		mark(col, i, y, y)
+	end
+
+	function FB.present()
+		for k = 1, #dirty do
+			local col = cols[dirty[k]]
+			local lo, hi = col.lo, col.hi
+			if lo == 0 and hi == H - 1 then
+				col.tex:SetPixels(col.px)
+			else
+				col.tex:SetPixels(table.move(col.px, lo * 5 + 1, (hi + 1) * 5, 1, {}), lo * 5)
+			end
+			col.lo, col.hi = nil, nil
+		end
+		dirty = {}
+	end
+
+	function FB.destroy()
+		for i = 0, 19 do
+			local col = cols[i]
+			if col then
+				pcall(function() col.spr:Destroy() end)
+				pcall(function() col.tex:Destroy() end)
+			end
+		end
+		cols = {}
+	end
+
+	-- 3 x 5 font as data: for each character, the lit pixels of its 5 x 5 cell
+	-- (index = row * 5 + column + 1; the glyph sits in columns 1-3). Written out as
+	-- numbers so drawing never parses strings at run time.
+	local GLYPHS = {
+		["0"] = { 2,3,4,7,9,12,14,17,19,22,23,24 }, ["1"] = { 3,7,8,13,18,22,23,24 },
+		["2"] = { 2,3,4,9,12,13,14,17,22,23,24 }, ["3"] = { 2,3,4,9,12,13,14,19,22,23,24 },
+		["4"] = { 2,4,7,9,12,13,14,19,24 }, ["5"] = { 2,3,4,7,12,13,14,19,22,23,24 },
+		["6"] = { 2,3,4,7,12,13,14,17,19,22,23,24 }, ["7"] = { 2,3,4,9,13,18,23 },
+		["8"] = { 2,3,4,7,9,12,13,14,17,19,22,23,24 }, ["9"] = { 2,3,4,7,9,12,13,14,19,22,23,24 },
+		A = { 3,7,9,12,13,14,17,19,22,24 }, B = { 2,3,7,9,12,13,17,19,22,23 }, C = { 2,3,4,7,12,17,22,23,24 },
+		D = { 2,3,7,9,12,14,17,19,22,23 }, E = { 2,3,4,7,12,13,17,22,23,24 }, F = { 2,3,4,7,12,13,17,22 },
+		G = { 2,3,4,7,12,14,17,19,22,23,24 }, H = { 2,4,7,9,12,13,14,17,19,22,24 }, I = { 2,3,4,8,13,18,22,23,24 },
+		J = { 4,9,14,17,19,22,23,24 }, K = { 2,4,7,9,12,13,17,19,22,24 }, L = { 2,7,12,17,22,23,24 },
+		M = { 2,4,7,8,9,12,13,14,17,19,22,24 }, N = { 2,3,7,9,12,14,17,19,22,24 },
+		O = { 2,3,4,7,9,12,14,17,19,22,23,24 }, P = { 2,3,4,7,9,12,13,14,17,22 },
+		Q = { 2,3,4,7,9,12,14,17,18,19,24 }, R = { 2,3,7,9,12,13,17,19,22,24 },
+		S = { 2,3,4,7,12,13,14,19,22,23,24 }, T = { 2,3,4,8,13,18,23 }, U = { 2,4,7,9,12,14,17,19,22,23,24 },
+		V = { 2,4,7,9,12,14,17,19,23 }, W = { 2,4,7,9,12,13,14,17,18,19,22,24 }, X = { 2,4,7,9,13,17,19,22,24 },
+		Y = { 2,4,7,9,13,18,23 }, Z = { 2,3,4,9,13,17,22,23,24 }, [":"] = { 8,18 }, ["-"] = { 12,13,14 },
+		["!"] = { 3,8,13,23 }, ["?"] = { 2,3,4,9,13,23 }, ["."] = { 23 }, [","] = { 18,22 },
+		["/"] = { 4,9,13,17,22 }, ["+"] = { 8,12,13,14,18 }, ["="] = { 7,8,9,17,18,19 }, ["("] = { 3,7,12,17,23 },
+		[")"] = { 3,9,14,19,23 }, ["'"] = { 3,8 }, ["%"] = { 2,4,9,13,17,22,24 }, ["<"] = { 4,8,12,18,24 },
+		[">"] = { 2,8,14,18,22 }, ["_"] = { 22,23,24 }, [" "] = {  },
+	}
+	local cache = {} -- [fg][bg][ch] = 25 pixels; built the first time a character is used
+
+	-- add or replace a character, e.g. an icon on a control character ("\1"), so icons
+	-- can sit inside text strings; lit = cell indexes (row * 5 + column + 1, 1-25)
+	function FB.defineGlyph(ch, lit)
+		GLYPHS[ch] = lit
+		for _, byFg in pairs(cache) do
+			for _, byBg in pairs(byFg) do byBg[ch] = nil end
+		end
+	end
+
+	function FB.glyph(ch, fg, bg)
+		local byFg = cache[fg]
+		if not byFg then byFg = {}; cache[fg] = byFg end
+		local byBg = byFg[bg]
+		if not byBg then byBg = {}; byFg[bg] = byBg end
+		local img = byBg[ch]
+		if img then return img end
+		img = table.create(25, bg)
+		local lit = GLYPHS[ch]
+		if lit then
+			for k = 1, #lit do img[lit[k]] = fg end
+		end
+		byBg[ch] = img
+		return img
+	end
+
+	-- skipSpaces: on a background just filled with bg, spaces need no drawing
+	function FB.text(s, i, y, fg, bg, skipSpaces)
+		s = string.upper(tostring(s))
+		if y < 0 or y + 5 > H then return i + #s end
+		local byFg = cache[fg]
+		local glyphs = byFg and byFg[bg]
+		local at, y1 = y * 5 + 1, y + 4
+		local last = math.min(#s, 20 - i)
+		-- one step per character: lookups and table.move are built-ins
+		for k = 1, last do
+			local ch = s:sub(k, k)
+			if not (skipSpaces and ch == " ") then
+				local img = glyphs and glyphs[ch]
+				if not img then
+					img = FB.glyph(ch, fg, bg)
+					glyphs = cache[fg][bg]
+				end
+				local n = i + k - 1
+				local col = cols[n]
+				if col then
+					table.move(img, 1, 25, at, col.px)
+					if col.lo == nil then
+						col.lo, col.hi = y, y1
+						dirty[#dirty + 1] = n
+					else
+						if y < col.lo then col.lo = y end
+						if y1 > col.hi then col.hi = y1 end
+					end
+				end
+			end
+		end
+		return i + #s
+	end
+
+	function FB.textCenter(s, y, fg, bg)
+		s = tostring(s)
+		local i = (20 - #s) // 2
+		FB.text(s, i, y, fg, bg)
+		return i
+	end
+
+	function FB.bigText(s, x, y, fg, k, z)
+		s = string.upper(tostring(s))
+		local made = { textures = {}, sprites = {} }
+		local texFor = {}
+		for n = 1, #s do
+			local ch = s:sub(n, n)
+			if ch ~= " " then
+				local tex = texFor[ch]
+				if not tex then
+					tex = texture.new(vector2.new(5, 5), FB.glyph(ch, fg, 0))
+					texFor[ch] = tex
+					made.textures[#made.textures + 1] = tex
+				end
+				local spr = sprite.new(tex, vector2.new(5, 5), vector2.new(x + (n - 1) * 5 * k, y))
+				spr.scale = vector2.new(k, k)
+				spr.zindex = z or 20
+				made.sprites[#made.sprites + 1] = spr
+			end
+		end
+		function made.destroy()
+			for _, spr in ipairs(made.sprites) do pcall(function() spr:Destroy() end) end
+			for _, tex in ipairs(made.textures) do pcall(function() tex:Destroy() end) end
+			made.sprites, made.textures = {}, {}
+		end
+		return made
+	end
+end
+
+------------------------------------------------------------------------
+-- KEYS FILES
+-- A file becomes a list of { key, name }. Your keys file lives in ONE shared list
+-- (mine), saved after every change, so an item dropped during a bulk job is safe.
+------------------------------------------------------------------------
+local HEADER = "# NFT keys: anyone with a key can take the item. Keep this file private.\n"
+
+local function readKeys(fileName)
+	local data = os.readfile(fileName)
+	if data == false or data == nil then return nil end
+	local list, seen = {}, {}
+	for line in tostring(data):gmatch("[^\r\n]+") do
+		local trimmed = line:match("^%s*(.-)%s*$")
+		if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" and trimmed:sub(1, 2) ~= "--" then
+			local key = trimmed:match("^(%S+)")
+			if key and not seen[key] then
+				seen[key] = true
+				list[#list + 1] = { key = key, name = trimmed:match("^%S+%s+#%s*(.-)%s*$") }
+			end
+		end
+	end
+	return list
+end
+
+local function writeKeys(fileName, list)
+	local lines = { HEADER }
+	for _, e in ipairs(list) do
+		-- a name with a line break would turn into a line of its own
+		local name = if e.name then tostring(e.name):gsub("[%c]", " ") else nil
+		lines[#lines + 1] = e.key .. (if name then "  # " .. name else "") .. "\n"
+	end
+	os.makefile(fileName, table.concat(lines))
+end
+
+local mine = readKeys(CONFIG.KEYS_FILE)
+if mine == nil then
+	-- first run of this version: take over the old keys file (the old file is kept)
+	mine = readKeys(CONFIG.OLD_NAME) or {}
+	if #mine > 0 then writeKeys(CONFIG.KEYS_FILE, mine) end
+end
+local mineSet = {}
+for _, e in ipairs(mine) do mineSet[e.key] = true end
+
+local function saveMine() writeKeys(CONFIG.KEYS_FILE, mine) end
+
+local function addMine(key, name)
+	if mineSet[key] then return false end
+	mineSet[key] = true
+	mine[#mine + 1] = { key = key, name = name }
+	saveMine()
+	return true
+end
+
+local function removeMine(key)
+	if not mineSet[key] then return end
+	mineSet[key] = nil
+	for i, e in ipairs(mine) do
+		if e.key == key then table.remove(mine, i); break end
+	end
+	saveMine()
+end
+
+local function itemLabel(item)
+	if type(item) ~= "table" then return "item" end
+	local name = tostring(item.name or "item")
+	if item.kind then name ..= " (" .. tostring(item.kind) .. ")" end
+	return name
+end
+
+-- keys that stopped working go to OLD_FILE, so nothing is ever thrown away
+local function archiveKeys(list)
+	if #list == 0 then return end
+	local old = readKeys(CONFIG.OLD_FILE) or {}
+	for _, e in ipairs(list) do old[#old + 1] = e end
+	writeKeys(CONFIG.OLD_FILE, old)
+end
+
+local function shortName(label) return (tostring(label):gsub("%s*%(.-%)$", "")) end
+
+-- a message from the card (like "unknown id, or already claimed") as screen lines
+-- of at most 20 characters, broken between words
+local function wrapWords(str, colour, maxLines)
+	local out, cur = {}, ""
+	for word in tostring(str):upper():gmatch("%S+") do
+		if cur == "" then cur = word
+		elseif #cur + 1 + #word <= 20 then cur ..= " " .. word
+		else out[#out + 1] = { cur:sub(1, 20), colour }; cur = word end
+	end
+	if cur ~= "" then out[#out + 1] = { cur:sub(1, 20), colour } end
+	while #out > maxLines do table.remove(out) end
+	return out
+end
+
+local function nameOf(entry)
+	if entry.name then return entry.name end
+	local ok, info = pcall(nft.info, entry.key)
+	if ok and type(info) == "table" then return itemLabel(info) end
+	return "unknown item"
+end
+
+
+------------------------------------------------------------------------
+-- ICONS: extra font characters, so an icon is just a character in a string
+------------------------------------------------------------------------
+local ICON = {}
+do
+	ICON.LOCK = "\1"; FB.defineGlyph("\1", { 2,3,4,7,9,11,12,13,14,15,16,17,19,20,21,22,23,24,25 })
+	ICON.BOX = "\2"; FB.defineGlyph("\2", { 2,3,4,6,10,11,12,13,14,15,16,20,21,22,23,24,25 })
+	ICON.DOWN = "\3"; FB.defineGlyph("\3", { 3,8,11,13,15,17,18,19,23 })
+	ICON.UP = "\4"; FB.defineGlyph("\4", { 3,7,8,9,11,13,15,18,23 })
+	ICON.FILE = "\5"; FB.defineGlyph("\5", { 1,2,3,6,9,11,15,16,20,21,22,23,24,25 })
+	ICON.SYNC = "\6"; FB.defineGlyph("\6", { 2,3,4,5,6,10,11,16,20,21,22,23,24 })
+	ICON.INFO = "\7"; FB.defineGlyph("\7", { 3,12,13,18,22,23,24 })
+	ICON.EYE = "\8"; FB.defineGlyph("\8", { 7,8,9,11,13,15,17,18,19 })
+	ICON.POWER = "\9"; FB.defineGlyph("\9", { 3,6,8,10,11,13,15,16,20,22,23,24 })
+	ICON.FISH = "\10"; FB.defineGlyph("\10", { 7,8,10,11,12,14,15,17,18,20 })
+	ICON.CRATE = "\11"; FB.defineGlyph("\11", { 1,2,3,4,5,6,7,9,10,11,13,15,16,17,19,20,21,22,23,24,25 })
+	ICON.GEM = "\12"; FB.defineGlyph("\12", { 3,7,9,11,15,17,19,23 })
+	ICON.CHECK = "\13"; FB.defineGlyph("\13", { 10,14,16,18,22 })
+	ICON.CROSS = "\14"; FB.defineGlyph("\14", { 1,5,7,9,13,17,19,21,25 })
+	ICON.WARN = "\15"; FB.defineGlyph("\15", { 3,8,12,14,17,19,21,22,23,24,25 })
+	ICON.UPDOWN = "\16"; FB.defineGlyph("\16", { 3,7,8,9,17,18,19,23 })
+	ICON.ENTER = "\17"; FB.defineGlyph("\17", { 5,10,12,15,16,17,18,19,20,22 })
+	ICON.BACK = "\18"; FB.defineGlyph("\18", { 3,7,11,12,13,14,15,17,23 })
+	ICON.DOT = "\19"; FB.defineGlyph("\19", { 7,8,9,12,13,14,17,18,19 })
+	ICON.KEY = "\20"; FB.defineGlyph("\20", { 6,7,11,12,13,14,15,16,17,19 })
+	ICON.ANTENNA = "\21"; FB.defineGlyph("\21", { 3,6,8,10,12,13,14,16,20,21,22,23,24,25 }) -- arrow into a tray: the hopper
+end
+
+------------------------------------------------------------------------
+-- LAYOUT AND DRAWING (20 columns of 5 px; text is one character per column)
+------------------------------------------------------------------------
+local CLEAR = 0                 -- transparent: shows BG, and the selection pill behind
+local HEAD_H = 12               -- header rows 0-10, accent line on row 11
+local ROW_Y0, ROW_PITCH, ROWS = 16, 8, 7 -- list text rows at y = 16, 24 ... 64
+local FOOT_Y = 71               -- footer: divider on 71, content on 74-78
+
+local function fit(s, n)
+	s = tostring(s)
+	if #s <= n then return s end
+	return s:sub(1, n - 1) .. "."
+end
+
+local function text(s, col, y, fg, bg) FB.text(s, col, y, fg, bg or CLEAR, true) end
+local function center(s, y, fg, bg)
+	s = fit(s, 20)
+	text(s, (20 - #s) // 2, y, fg, bg)
+end
+
+-- rounded rectangle on whole columns: a fill and four corner pixels
+local function card(c0, c1, y, h, colour, outside)
+	FB.fill(c0, c1, y, h, colour)
+	outside = outside or CLEAR
+	FB.pset(c0 * 5, y, outside); FB.pset(c1 * 5 + 4, y, outside)
+	FB.pset(c0 * 5, y + h - 1, outside); FB.pset(c1 * 5 + 4, y + h - 1, outside)
+end
+
+local function rowY(i) return ROW_Y0 + (i - 1) * ROW_PITCH end
+
+local function clearBody() FB.fill(0, 19, HEAD_H, FOOT_Y - HEAD_H, CLEAR) end
+
+-- the header background is drawn once; after that only the title and the
+-- badge are redrawn, and only when they change
+local headTitle, headBadge, headRoom = nil, nil, 0
+local function drawHeader(title, badge)
+	if headTitle == nil then
+		FB.fill(0, 19, 0, HEAD_H - 1, CONFIG.HEAD)
+		FB.fill(0, 19, HEAD_H - 1, 1, CONFIG.ACCENT)
+		text(ICON.LOCK, 1, 3, CONFIG.ACCENT, CONFIG.HEAD)
+	end
+	if badge then badge = fit(badge, 3) end
+	-- without a badge the title may use the badge's columns too
+	local room = if badge then 12 else 16
+	title = fit(title, room)
+	local titleChanged = title ~= headTitle or room ~= headRoom
+	if badge ~= headBadge then
+		FB.fill(15, 18, 1, 9, CONFIG.HEAD)
+		if badge then
+			local c0 = 17 - #badge -- the pill is one column wider than the number
+			card(c0, 18, 1, 9, CONFIG.PILL, CONFIG.HEAD)
+			FB.pset(c0 * 5 + 1, 1, CONFIG.HEAD); FB.pset(c0 * 5 + 1, 9, CONFIG.HEAD) -- rounder ends
+			FB.pset(94, 1, CONFIG.HEAD); FB.pset(94, 9, CONFIG.HEAD)
+			text(badge, c0 + 1, 3, CONFIG.TEXT, CONFIG.PILL)
+		end
+		headBadge = badge
+		if not badge then titleChanged = true end -- the title may reach into those columns
+	end
+	if titleChanged then
+		-- padded with spaces (drawn, not skipped) so the old title is overwritten
+		FB.text(title .. string.rep(" ", room - #title), 3, 3, CONFIG.TEXT, CONFIG.HEAD)
+		headTitle, headRoom = title, room
+	end
+end
+
+-- footer: key hints, or a notification for a few seconds
+local footHints, footNote, footNoteColour, footNoteIcon, footUntil = nil, nil, CONFIG.TEXT, nil, 0
+local footDrawn = nil
+local HINTS = {
+	list = { { ICON.UPDOWN, "MOVE" }, { ICON.ENTER, "OPEN" }, { ICON.BACK, "BACK" } },
+	top = { { ICON.UPDOWN, "MOVE" }, { ICON.ENTER, "OPEN" } },
+	page = { { ICON.UPDOWN, "SCROLL" }, { ICON.BACK, "BACK" } },
+	back = { { ICON.ENTER, "OK" }, { ICON.BACK, "BACK" } },
+	confirm = { { ICON.ENTER, "YES" }, { ICON.BACK, "NO" } },
+	stop = { { ICON.BACK, "STOP" } },
+	listen = { { ICON.BACK, "STOP LISTENING" } },
+}
+local function drawFooter()
+	local state = tostring(footNote) .. tostring(footHints) .. tostring(footNoteColour)
+	if state == footDrawn then return end
+	if footDrawn == nil then FB.fill(0, 19, FOOT_Y, 1, CONFIG.LINE) end
+	footDrawn = state
+	FB.fill(0, 19, FOOT_Y + 4, 5, CLEAR)
+	if footNote then
+		text(footNoteIcon .. " " .. fit(footNote, 17), 1, FOOT_Y + 4, footNoteColour)
+	elseif footHints then
+		local col = 1
+		for _, h in ipairs(footHints) do
+			text(h[1], col, FOOT_Y + 4, CONFIG.ACCENT)
+			text(h[2], col + 1, FOOT_Y + 4, CONFIG.MUTED)
+			col += #h[2] + 2
+		end
+	end
+end
+local sfx -- defined below
+local function notify(msg, colour, icon)
+	if colour == CONFIG.BAD then sfx("bad") elseif colour == CONFIG.WARN then sfx("warn") end
+	footNote, footNoteColour, footNoteIcon, footUntil = msg, colour or CONFIG.TEXT, icon or ICON.DOT, os.clock() + 3.5
+	drawFooter()
+end
+
+------------------------------------------------------------------------
+-- SPRITES: the sliding selection pill (behind the framebuffer) and big icons
+------------------------------------------------------------------------
+local pill = { y = -50, target = -50, parts = {} }
+local spriteBits = {} -- every texture and sprite we make, for cleanup
+
+local function makePill()
+	local P = CONFIG.PILL
+	local capL = texture.new(vector2.new(2, 8), { 0, P, P, P, P, P, P, P, P, P, P, P, P, P, 0, P })
+	local capR = texture.new(vector2.new(2, 8), { P, 0, P, P, P, P, P, P, P, P, P, P, P, P, P, 0 })
+	local mid = texture.new(vector2.new(1, 1), { P })
+	local l = sprite.new(capL, vector2.new(2, 8), vector2.new(2, -50))
+	local m = sprite.new(mid, vector2.new(1, 1), vector2.new(4, -50))
+	m.scale = vector2.new(92, 8)
+	local r = sprite.new(capR, vector2.new(2, 8), vector2.new(96, -50))
+	for _, s in ipairs({ l, m, r }) do s.zindex = -20 end -- behind the framebuffer (-10)
+	pill.parts = { l, m, r }
+	for _, b in ipairs({ l, m, r, capL, capR, mid }) do spriteBits[#spriteBits + 1] = b end
+end
+
+local function placePill(y)
+	y = math.floor(y + 0.5)
+	local p = pill.parts
+	if p[1].position.Y ~= y then
+		p[1].position = vector2.new(2, y)
+		p[2].position = vector2.new(4, y)
+		p[3].position = vector2.new(96, y)
+	end
+end
+
+local function pillTo(row, instant) -- row = visible row number, or nil to hide
+	pill.target = if row then rowY(row) - 2 else -50
+	if instant or not row or pill.y < 0 then pill.y = pill.target; placePill(pill.y) end
+end
+
+local function animatePill()
+	if pill.y == pill.target then return end
+	local d = pill.target - pill.y
+	if math.abs(d) < 0.6 then pill.y = pill.target else pill.y += d * CONFIG.SLIDE end
+	placePill(pill.y)
+end
+
+-- a big icon (a glyph texture scaled up), destroyed when the screen changes
+local bigIcons = {}
+local function bigIcon(ch, colour, x, y, scale)
+	local tex = texture.new(vector2.new(5, 5), FB.glyph(ch, colour, 0))
+	local spr = sprite.new(tex, vector2.new(5, 5), vector2.new(x, y))
+	spr.scale = vector2.new(scale, scale)
+	bigIcons[#bigIcons + 1] = { spr = spr, tex = tex }
+end
+local function clearBigIcons()
+	for _, b in ipairs(bigIcons) do
+		pcall(function() b.spr:Destroy() end)
+		pcall(function() b.tex:Destroy() end)
+	end
+	bigIcons = {}
+end
+
+-- a chip: rounded label like a button
+local function chip(icon, label, col, y, colour)
+	local w = #label + 2
+	card(col, col + w - 1, y - 2, 9, colour)
+	text(icon, col, y, CONFIG.TEXT, colour)
+	text(label, col + 1, y, CONFIG.TEXT, colour)
+	return col + w + 1
+end
+
+------------------------------------------------------------------------
+-- SOUND EFFECTS: short square-wave blips; each plays in its own thread, and a
+-- newer effect on the same channel cuts the older one off
+------------------------------------------------------------------------
+local SFX = { -- { hz, seconds } ...; channel 1 for UI, channel 2 for events
+	move = { ch = 1, { 1320, 0.025 } },
+	ok = { ch = 1, { 880, 0.03 }, { 1320, 0.04 } },
+	back = { ch = 1, { 660, 0.03 }, { 440, 0.04 } },
+	tick = { ch = 1, { 1760, 0.02 } },
+	stored = { ch = 2, { 784, 0.07 }, { 988, 0.07 }, { 1568, 0.14 } },
+	done = { ch = 2, { 660, 0.06 }, { 880, 0.06 }, { 1320, 0.14 } },
+	bad = { ch = 2, { 220, 0.08 }, { 165, 0.16 } },
+	warn = { ch = 2, { 523, 0.07 }, { 392, 0.1 } },
+}
+local sfxToken = { 0, 0 }
+function sfx(name)
+	local e = SFX[name]
+	if not CONFIG.SOUND or not e then return end
+	local ch = e.ch
+	sfxToken[ch] += 1
+	local token = sfxToken[ch]
+	task.spawn(function()
+		for _, note in ipairs(e) do
+			if sfxToken[ch] ~= token then return end
+			sound.Play(ch, note[1], CONFIG.VOLUME, 2)
+			wait(note[2])
+		end
+		if sfxToken[ch] == token then sound.Play(ch) end
+	end)
+end
+
+------------------------------------------------------------------------
+-- INPUT: callbacks queue actions; the main loop handles them
+------------------------------------------------------------------------
+local actions = {}
+local typing = false -- while the terminal is used for typing, ignore keys
+local quietUntil = 0  -- ...and for a moment after, so the Enter that ended it cannot
+                      -- also press a button on the next screen (like YES)
+local function push(a)
+	if not typing and os.clock() >= quietUntil and #actions < 8 then actions[#actions + 1] = a end
+end
+
+local KEYS = { Up = "up", W = "up", Down = "down", S = "down",
+	Return = "ok", KeypadEnter = "ok", Space = "ok", Right = "ok",
+	Escape = "back", Backspace = "back", Left = "back" }
+control:Connect(0, function(kind, pressed, keycode)
+	if kind == "Keyboard" and pressed and keycode and KEYS[keycode.Name] then push(KEYS[keycode.Name]) end
+end)
+
+local TYPE_WARNING = { "Others can see what you type;", "it is wiped right after." }
+
+-- type a line in the terminal, then wipe it (keys must not stay on screen)
+local function askText(lines)
+	typing = true
+	actions = {}
+	render.graphics = false
+	render.text = true
+	os.cls()
+	for _, l in ipairs(lines) do print(l) end
+	local answer = os.input("> ")
+	os.cls()
+	render.text = false
+	render.graphics = true
+	typing = false
+	quietUntil = os.clock() + 0.3
+	actions = {}
+	return (tostring(answer or ""):match("^%s*(.-)%s*$"))
+end
+
+------------------------------------------------------------------------
+-- SCREENS: { draw = function(), on = function(action), hints = ... }
+------------------------------------------------------------------------
+local screen
+local running = true
+
+local function show(s)
+	clearBigIcons()
+	pillTo(nil, true)
+	screen = s
+	if not s.clearsBody then clearBody() end
+	s.draw()
+	footHints = HINTS[s.hints or "back"]
+	drawFooter()
+end
+
+local function itemIcon(kind)
+	kind = tostring(kind or ""):lower()
+	if kind:find("fish") then return ICON.FISH end
+	if kind:find("manifest") or kind:find("crate") then return ICON.CRATE end
+	return ICON.GEM
+end
+
+-- a list of choices: { label, icon, colour, run }; scrolls past 7 rows
+local function menuScreen(title, badge, getChoices, onBack, hints)
+	local s = { sel = 1, top = 1, hints = hints or "list", clearsBody = true }
+	local cached = nil
+	local function choices()
+		if not cached then cached = getChoices() end
+		return cached
+	end
+	local function iconColour(c, selected)
+		if c.colour then return c.colour end
+		return if selected then CONFIG.TEXT else CONFIG.MUTED
+	end
+	-- a card under the list explaining the selected choice (choices with .desc)
+	local function drawDesc()
+		local e = choices()[s.sel]
+		if not (e and e.desc) then return end
+		card(0, 19, 50, 19, CONFIG.SURF)
+		FB.text(fit(e.desc[1], 18), 1, 53, CONFIG.TEXT, CONFIG.SURF, true)
+		if e.desc[2] then FB.text(fit(e.desc[2], 18), 1, 60, CONFIG.MUTED, CONFIG.SURF, true) end
+	end
+	local function drawRows()
+		local c = choices()
+		FB.fill(0, 19, HEAD_H, FOOT_Y - HEAD_H, CLEAR)
+		drawDesc()
+		for i = 1, ROWS do
+			local n = s.top + i - 1
+			local e = c[n]
+			if e then
+				text(e.icon or ICON.DOT, 1, rowY(i), iconColour(e, n == s.sel))
+				text(fit(e.label, 15), 3, rowY(i), e.colour or CONFIG.TEXT)
+			end
+		end
+		-- scroll hint dots on the right when the list is longer than the screen
+		if #c > ROWS then
+			if s.top > 1 then text(ICON.UP, 19, rowY(1), CONFIG.LINE) end
+			if s.top + ROWS - 1 < #c then text(ICON.DOWN, 19, rowY(ROWS), CONFIG.LINE) end
+		end
+	end
+	function s.draw()
+		cached = nil
+		local c = choices()
+		if s.sel > #c then s.sel = math.max(1, #c) end
+		drawHeader(title, if type(badge) == "function" then badge() else badge)
+		if #c == 0 and s.empty then
+			clearBody()
+			bigIcon(s.empty.icon, CONFIG.LINE, 42, 22, 3)
+			center(s.empty[1], 44, CONFIG.TEXT)
+			center(s.empty[2], 52, CONFIG.MUTED)
+			center(s.empty[3], 59, CONFIG.MUTED)
+			return
+		end
+		drawRows()
+		if c[s.sel] then pillTo(s.sel - s.top + 1, true) end
+	end
+	function s.refresh()
+		local keepSel = s.sel
+		s.draw()
+		s.sel = keepSel
+	end
+	function s.on(a)
+		local c = choices()
+		if a == "back" then if onBack then sfx("back"); onBack() end return end
+		if #c == 0 then return end
+		local old = s.sel
+		if a == "up" then s.sel = if s.sel > 1 then s.sel - 1 else #c
+		elseif a == "down" then s.sel = if s.sel < #c then s.sel + 1 else 1
+		elseif a == "ok" then sfx("ok"); c[s.sel].run(); return end
+		if s.sel == old then return end
+		sfx("move")
+		local top = s.top
+		if s.sel < s.top then s.top = s.sel elseif s.sel > s.top + ROWS - 1 then s.top = s.sel - ROWS + 1 end
+		if s.top ~= top then
+			drawRows()
+			pillTo(s.sel - s.top + 1, true)
+		else
+			-- only the two icons change colour; the pill slides behind the text
+			text(c[old].icon or ICON.DOT, 1, rowY(old - s.top + 1), iconColour(c[old], false), CLEAR)
+			text(c[s.sel].icon or ICON.DOT, 1, rowY(s.sel - s.top + 1), iconColour(c[s.sel], true), CLEAR)
+			pillTo(s.sel - s.top + 1)
+			drawDesc()
+		end
+	end
+	return s
+end
+
+-- a card of label/value lines; lines = { { text, colour } }, scrollable
+local CARD_LINES = 7
+local function cardScreen(title, lines, onBack)
+	local s = { top = 1, hints = if #lines > CARD_LINES then "page" else "back" }
+	function s.draw()
+		drawHeader(title, nil)
+		card(1, 18, 14, 54, CONFIG.SURF)
+		for i = 1, CARD_LINES do
+			local l = lines[s.top + i - 1]
+			if l then text(fit(l[1], 16), 2, 18 + (i - 1) * 7, l[2] or CONFIG.TEXT, CONFIG.SURF) end
+		end
+		if #lines > CARD_LINES then
+			if s.top > 1 then text(ICON.UP, 17, 18, CONFIG.MUTED, CONFIG.SURF) end
+			if s.top + CARD_LINES - 1 < #lines then text(ICON.DOWN, 17, 60, CONFIG.MUTED, CONFIG.SURF) end
+		end
+	end
+	function s.on(a)
+		if a == "back" or a == "ok" then sfx("back"); onBack(); return end
+		local top = s.top
+		if a == "up" and s.top > 1 then s.top -= 1 end
+		if a == "down" and s.top + CARD_LINES - 1 < #lines then s.top += 1 end
+		if s.top ~= top then sfx("move"); s.draw() end
+	end
+	return s
+end
+
+-- a result or question: a big icon, a title and up to three lines
+local function messageScreen(title, icon, iconColour, heading, lines, onOk, onBack, hints)
+	local s = { hints = hints or "back" }
+	-- the screen's own sound when it opens
+	if iconColour == CONFIG.BAD then sfx("bad")
+	elseif iconColour == CONFIG.GOOD then sfx("done")
+	elseif iconColour == CONFIG.WARN then sfx("warn") end
+	function s.draw()
+		drawHeader(title, nil)
+		bigIcon(icon, iconColour, 40, 16, 4)
+		center(heading, 40, CONFIG.TEXT)
+		for i, l in ipairs(lines) do center(l[1], 47 + (i - 1) * 7, l[2] or CONFIG.MUTED) end
+	end
+	function s.on(a)
+		if a == "ok" then sfx("ok"); onOk() elseif a == "back" then sfx("back"); (onBack or onOk)() end
+	end
+	return s
+end
+
+local mainMenu, itemsMenu -- defined below
+local function goMain() show(mainMenu) end
+
+------------------------------------------------------------------------
+-- ITEM DETAILS
+------------------------------------------------------------------------
+local function wrapInto(lines, value, colour, width)
+	value = tostring(value)
+	if value == "" then lines[#lines + 1] = { "-", colour }; return end
+	for k = 1, #value, width do lines[#lines + 1] = { value:sub(k, k + width - 1), colour } end
+end
+
+local function infoLines(key, privateKey)
+	local ok, info = pcall(nft.info, key)
+	if not ok or type(info) ~= "table" then return nil end
+	local lines = {}
+	local shown = {}
+	local function field(k, v)
+		lines[#lines + 1] = { k:upper(), CONFIG.MUTED }
+		wrapInto(lines, v, CONFIG.TEXT, 16)
+	end
+	for _, k in ipairs({ "name", "kind", "minter", "holder" }) do
+		if info[k] ~= nil then field(k, info[k]); shown[k] = true end
+	end
+	for k, v in pairs(info) do -- any other fields the card gives
+		if not shown[k] and type(v) ~= "table" and type(v) ~= "function" then field(tostring(k), v) end
+	end
+	if privateKey then
+		local okp, pub = pcall(nft.public, key)
+		if okp and type(pub) == "string" then
+			lines[#lines + 1] = { "PUBLIC KEY", CONFIG.MUTED }
+			wrapInto(lines, pub, CONFIG.KEY, 16)
+		end
+	end
+	return lines
+end
+
+local function publicLines(key)
+	local ok, pub = pcall(nft.public, key)
+	if not ok or type(pub) ~= "string" then return nil end
+	print("public key: " .. pub) -- safe to share; stays in the terminal for copying
+	local lines = { { ICON.EYE .. " SAFE TO SHARE", CONFIG.GOOD } }
+	wrapInto(lines, pub, CONFIG.KEY, 16)
+	lines[#lines + 1] = { "", CONFIG.TEXT }
+	lines[#lines + 1] = { "ALSO PRINTED IN", CONFIG.MUTED }
+	lines[#lines + 1] = { "THE TERMINAL", CONFIG.MUTED }
+	return lines
+end
+
+local function unknownKey(title, back)
+	show(messageScreen(title, ICON.CROSS, CONFIG.BAD, "UNKNOWN KEY", {
+		{ "THE CARD DOES NOT", CONFIG.MUTED }, { "KNOW THIS KEY", CONFIG.MUTED } }, back))
+end
+
+------------------------------------------------------------------------
+-- BULK JOBS: a progress card; Escape stops after the current item
+------------------------------------------------------------------------
+local function progress(title, done, total, good, bad, label)
+	if done == 0 then -- the card and empty track, once per job
+		drawHeader(title, nil)
+		card(1, 18, 14, 54, CONFIG.SURF)
+		card(2, 17, 27, 5, CONFIG.LINE, CONFIG.SURF)
+	end
+	-- after that only the parts that change: counts, bar, current item, totals
+	local pct = if total > 0 then math.floor(100 * done / total + 0.5) else 0
+	local count = done .. " OF " .. total
+	FB.text(count .. string.rep(" ", 12 - #count), 2, 18, CONFIG.TEXT, CONFIG.SURF)
+	local p = string.rep(" ", 4 - #tostring(pct)) .. pct .. "%"
+	FB.text(p, 13, 18, CONFIG.ACCENT, CONFIG.SURF)
+	local filled = math.floor(16 * done / math.max(total, 1) + 0.5)
+	if filled > 0 then card(2, 1 + filled, 27, 5, CONFIG.ACCENT, CONFIG.SURF) end
+	local l = if label and label ~= "" then itemIcon(label) .. " " .. fit((label:gsub("%s*%(.-%)$", "")), 14) else ""
+	FB.text(l .. string.rep(" ", 16 - #l), 2, 37, CONFIG.MUTED, CONFIG.SURF)
+	FB.text(ICON.CHECK .. " " .. good .. "   ", 2, 52, CONFIG.GOOD, CONFIG.SURF)
+	FB.text(ICON.CROSS .. " " .. bad .. "   ", 9, 52, if bad > 0 then CONFIG.BAD else CONFIG.MUTED, CONFIG.SURF)
+	if done > 0 then sfx("tick") end
+	FB.present()
+end
+
+local function stopRequested()
+	for i = #actions, 1, -1 do
+		if actions[i] == "back" then actions = {}; return true end
+	end
+	actions = {}
+	return false
+end
+
+local function resultScreen(title, good, bad, verbGood, stopped, fileName, left)
+	local icon, colour, heading
+	if bad == 0 and not stopped then icon, colour, heading = ICON.CHECK, CONFIG.GOOD, verbGood .. " " .. good
+	elseif good == 0 then icon, colour, heading = ICON.CROSS, CONFIG.BAD, "NOTHING " .. verbGood
+	else icon, colour, heading = ICON.WARN, CONFIG.WARN, verbGood .. " " .. good .. ", FAILED " .. bad end
+	show(messageScreen(title, icon, colour, heading, {
+		{ if stopped then "STOPPED EARLY" else "", CONFIG.WARN },
+		{ left .. " KEY" .. (if left == 1 then "" else "S") .. " LEFT IN", CONFIG.MUTED },
+		{ fit(fileName, 20), CONFIG.MUTED },
+	}, goMain))
+end
+
+local function fileProblem(title, heading, fileName)
+	show(messageScreen(title, ICON.CROSS, CONFIG.BAD, heading, { { fit(fileName, 20), CONFIG.MUTED } }, goMain))
+end
+
+local function bulkClaim(fileName)
+	if fileName == "" then goMain(); return end
+	if fileName == CONFIG.KEYS_FILE then fileProblem("CLAIM", "YOUR OWN KEYS FILE", fileName); return end
+	local list = readKeys(fileName)
+	if list == nil then fileProblem("CLAIM", "NO SUCH FILE", fileName); return end
+	if #list == 0 then fileProblem("CLAIM", "NO KEYS IN FILE", fileName); return end
+
+	clearBigIcons(); pillTo(nil, true); clearBody()
+	footHints = HINTS.stop; footNote = nil; drawFooter()
+	local good, bad, left, stopped = 0, 0, {}, false
+	progress("CLAIMING", 0, #list, 0, 0, "")
+	for i, e in ipairs(list) do
+		if stopped then left[#left + 1] = e
+		elseif mineSet[e.key] then good += 1
+		else
+			local ok, success, newKey, item = pcall(nft.claim, e.key)
+			local label
+			if ok and success == true and type(newKey) == "string" then
+				label = itemLabel(item)
+				addMine(newKey, label)
+				good += 1
+			else
+				bad += 1
+				left[#left + 1] = e
+				label = if ok then tostring(newKey or "failed") else "error"
+			end
+			progress("CLAIMING", i, #list, good, bad, label)
+			wait(CONFIG.CLAIM_GAP)
+			if stopRequested() then stopped = true end
+		end
+	end
+	writeKeys(fileName, left) -- claimed keys are dead; keep the rest
+	resultScreen("CLAIM", good, bad, "CLAIMED", stopped, fileName, #left)
+end
+
+local function bulkRedeem(fileName, list, isMine)
+	clearBigIcons(); pillTo(nil, true); clearBody()
+	footHints = HINTS.stop; footNote = nil; drawFooter()
+	local good, bad, remaining, stopped = 0, 0, {}, false
+	progress("REDEEMING", 0, #list, 0, 0, "")
+	for i, e in ipairs(list) do
+		if stopped then remaining[#remaining + 1] = e
+		else
+			local label = nameOf(e)
+			local ok, success, why = pcall(nft.redeem, e.key)
+			if ok and success == true then
+				good += 1
+				removeMine(e.key) -- does nothing if the key was not yours
+			else
+				bad += 1
+				remaining[#remaining + 1] = e
+				label = if ok then tostring(why or "failed") else "error"
+			end
+			if not isMine then writeKeys(fileName, remaining) end
+			progress("REDEEMING", i, #list, good, bad, label)
+			if i < #list then wait(CONFIG.REDEEM_GAP) end
+			if stopRequested() then stopped = true end
+		end
+	end
+	if not isMine then writeKeys(fileName, remaining) end
+	resultScreen("REDEEM", good, bad, "REDEEMED", stopped, fileName, if isMine then #mine else #remaining)
+end
+
+local redeemMenu -- defined below
+local function askRedeem(fileName)
+	local isMine = fileName == "" or fileName == CONFIG.KEYS_FILE
+	local list
+	if isMine then
+		fileName = CONFIG.KEYS_FILE
+		list = table.clone(mine) -- items dropped during the job stay in the file
+	else
+		list = readKeys(fileName)
+		if list == nil then fileProblem("REDEEM", "NO SUCH FILE", fileName); return end
+	end
+	if #list == 0 then fileProblem("REDEEM", "NOTHING TO REDEEM", fileName); return end
+	show(messageScreen("REDEEM", ICON.UP, CONFIG.ACCENT,
+		"TAKE OUT " .. #list .. " ITEM" .. (if #list == 1 then "" else "S") .. "?",
+		{ { "FROM " .. fit(fileName, 15), CONFIG.MUTED } },
+		function() bulkRedeem(fileName, list, isMine) end, function() show(redeemMenu) end, "confirm"))
+end
+
+-- SYNC: make the keys file match the vault
+--  * keys of items in your vault that are missing from the file are added
+--  * keys in the file that are not in the vault any more (someone redeemed or
+--    claimed them) are moved to OLD_FILE: out of the list, but never thrown away
+-- nft.held() is the only judge (nft.info may still describe a used key).
+-- It may return nil, which means an empty vault; if it errors, nothing is moved.
+local function syncVault()
+	notify("SYNCING...", CONFIG.TEXT, ICON.SYNC)
+	FB.present()
+	local okHeld, held = pcall(nft.held)
+	local heldSet, added = {}, 0
+	if okHeld and type(held) == "table" then
+		for _, h in ipairs(held) do
+			local id = if type(h) == "table" then h.id elseif type(h) == "string" then h else nil
+			if type(id) == "string" then
+				heldSet[id] = true
+				if addMine(id, if type(h) == "table" then itemLabel(h) else nil) then added += 1 end
+			end
+		end
+	end
+	-- every key that is not in the vault is dead, but only when the vault could be read
+	local dead, deadSet = {}, {}
+	local readable = okHeld and (held == nil or type(held) == "table")
+	if readable then
+		for _, e in ipairs(mine) do
+			if not heldSet[e.key] then
+				dead[#dead + 1] = e
+				deadSet[e.key] = true
+			end
+		end
+	end
+	if #dead > 0 then
+		local keep = {}
+		for _, e in ipairs(mine) do
+			if deadSet[e.key] then mineSet[e.key] = nil else keep[#keep + 1] = e end
+		end
+		mine = keep
+		saveMine()
+		archiveKeys(dead)
+	end
+	footNote = nil
+	local lines = {
+		{ added .. " NEW KEY" .. (if added == 1 then "" else "S") .. " ADDED", CONFIG.MUTED },
+		{ #dead .. " DEAD KEY" .. (if #dead == 1 then "" else "S") .. " MOVED", CONFIG.MUTED },
+	}
+	if #dead > 0 then lines[3] = { "TO " .. CONFIG.OLD_FILE, CONFIG.MUTED } end
+	if not readable then
+		show(messageScreen("SYNC", ICON.CROSS, CONFIG.BAD, "VAULT UNREADABLE",
+			{ { "NOTHING WAS CHANGED", CONFIG.MUTED } }, goMain))
+		return
+	end
+	show(messageScreen("SYNC", ICON.CHECK, CONFIG.GOOD, "VAULT SYNCED", lines, goMain))
+	if added == 0 and #dead == 0 then sfx("ok") end
+end
+
+------------------------------------------------------------------------
+-- MENUS
+------------------------------------------------------------------------
+local function itemMenu(entry)
+	local label = nameOf(entry)
+	local s
+	local function back() show(s) end
+	s = menuScreen(shortName(label), nil, function()
+		return {
+			{ label = "INFO", icon = ICON.INFO, run = function()
+				local lines = infoLines(entry.key, true)
+				if lines then show(cardScreen("INFO", lines, back)) else unknownKey("INFO", back) end
+			end },
+			{ label = "PUBLIC KEY", icon = ICON.EYE, run = function()
+				local lines = publicLines(entry.key)
+				if lines then show(cardScreen("PUBLIC KEY", lines, back)) else unknownKey("PUBLIC KEY", back) end
+			end },
+			{ label = "REDEEM", icon = ICON.UP, colour = CONFIG.WARN, run = function()
+				show(messageScreen("REDEEM", ICON.UP, CONFIG.ACCENT, "TAKE THIS OUT?", { { fit(label, 20), CONFIG.TEXT } },
+					function() bulkRedeem(CONFIG.KEYS_FILE, { entry }, true) end, back, "confirm"))
+			end },
+			{ label = "BACK", icon = ICON.BACK, run = function() show(itemsMenu) end },
+		}
+	end, function() show(itemsMenu) end)
+	return s
+end
+
+itemsMenu = menuScreen("ITEMS", function() return tostring(#mine) end, function()
+	local c = {}
+	for _, e in ipairs(mine) do
+		local label = nameOf(e)
+		c[#c + 1] = { label = label:gsub("%s*%(.-%)$", ""), icon = itemIcon(label), run = function() show(itemMenu(e)) end }
+	end
+	return c
+end, goMain)
+itemsMenu.empty = { "NO ITEMS YET", "DROP A FISH OR AN", "ITEM IN THE HOPPER", icon = ICON.BOX }
+
+------------------------------------------------------------------------
+-- LISTENING: only while the LISTEN screen is open
+------------------------------------------------------------------------
+local listenConn = nil   -- what nft.listen returned
+local listening = false  -- the hopper is turning items into keys for us
+local newItem = nil      -- label of an item stored since the last frame
+local sessionCount = 0   -- items stored since LISTEN was opened
+
+local function onDrop(id, item)
+	if type(id) ~= "string" then return end
+	local label = itemLabel(item)
+	addMine(id, label) -- always stored, whatever screen is open: never lose a key
+	sessionCount += 1
+	newItem = label
+end
+
+local function startListening()
+	if listening then return true end
+	local ok, conn = pcall(nft.listen, onDrop)
+	if not ok then return false end
+	listenConn, listening = conn, true
+	return true
+end
+
+-- stop if the game lets us; if it cannot be stopped, items keep being stored
+-- (with a message) rather than lost
+local function stopListening()
+	if not listening then return end
+	local conn = listenConn
+	local ok = conn ~= nil and pcall(function() conn:Disconnect() end)
+	if ok then listening, listenConn = false, nil end
+end
+
+local function listenScreen()
+	local s = { hints = "listen" }
+	local arrow, check -- big icons: one is on screen, the other parked off it
+	local showUntil = 0 -- showing "STORED" until this time
+	local dots, nextDot = 0, 0
+	local function line(y, str, colour)
+		FB.fill(0, 19, y, 5, CLEAR)
+		center(str, y, colour)
+	end
+	local function waitingText()
+		line(40, "LISTENING   ", CONFIG.TEXT)
+		line(48, "DROP A FISH OR ITEM", CONFIG.MUTED)
+		line(55, "IN THE NFT HOPPER", CONFIG.MUTED)
+	end
+	local function countText()
+		line(63, if sessionCount == 0 then "" else "STORED THIS TIME: " .. sessionCount, CONFIG.ACCENT)
+	end
+	function s.draw()
+		sessionCount = 0
+		drawHeader("LISTEN", tostring(#mine))
+		if not startListening() then
+			bigIcon(ICON.CROSS, CONFIG.BAD, 40, 16, 4)
+			line(40, "CANNOT LISTEN", CONFIG.TEXT)
+			line(48, "IS THE NFT", CONFIG.MUTED)
+			line(55, "EXPANSION FITTED?", CONFIG.MUTED)
+			sfx("bad")
+			return
+		end
+		bigIcon(ICON.ANTENNA, CONFIG.ACCENT, 40, 16, 4)
+		arrow = bigIcons[#bigIcons].spr
+		bigIcon(ICON.CHECK, CONFIG.GOOD, 40, -40, 4)
+		check = bigIcons[#bigIcons].spr
+		waitingText()
+		countText()
+	end
+	-- called by the main loop every frame
+	function s.tick(now)
+		if not arrow then return end
+		if now >= nextDot and showUntil == 0 then
+			-- "LISTENING", "LISTENING.", ... : three columns, three steps
+			dots = (dots + 1) % 4
+			FB.text(string.rep(".", dots) .. string.rep(" ", 3 - dots), 13, 40, CONFIG.TEXT, CLEAR)
+			nextDot = now + 0.4
+			-- the antenna "pulses" up and down a pixel
+			local y = if dots % 2 == 0 then 16 else 15
+			if arrow.position.Y ~= y then arrow.position = vector2.new(40, y) end
+		end
+		if showUntil > 0 and now >= showUntil then
+			showUntil = 0
+			check.position = vector2.new(40, -40)
+			arrow.position = vector2.new(40, 16)
+			waitingText()
+		end
+	end
+	-- an item arrived while this screen is open
+	function s.onItem(label)
+		if not arrow then return end
+		sfx("stored")
+		arrow.position = vector2.new(40, -40)
+		check.position = vector2.new(40, 16)
+		line(40, "STORED!", CONFIG.GOOD)
+		line(48, fit((label:gsub("%s*%(.-%)$", "")), 20), CONFIG.TEXT)
+		line(55, "KEY SAVED TO FILE", CONFIG.MUTED)
+		countText()
+		drawHeader("LISTEN", tostring(#mine))
+		showUntil = os.clock() + 2.5
+	end
+	function s.on(a)
+		if a == "back" or a == "ok" then
+			sfx("back")
+			stopListening()
+			if listening then notify("STILL LISTENING", CONFIG.WARN, ICON.WARN) end
+			show(mainMenu)
+		end
+	end
+	return s
+end
+
+local function fromKey(what)
+	local key = askText({
+		"NFT VAULT - " .. what,
+		"",
+		if what == "INFO" then "Type a private or public key" else "Type a private key",
+		"and press Enter.",
+		TYPE_WARNING[1], TYPE_WARNING[2],
+		"Empty line: back.",
+	})
+	if key == "" then goMain(); return end
+	local lines = if what == "INFO" then infoLines(key, mineSet[key] == true) else publicLines(key)
+	if lines then show(cardScreen(what, lines, goMain)) else unknownKey(what, goMain) end
+end
+
+local function askFile(what, run, back)
+	local name = askText({
+		"NFT VAULT - " .. what,
+		"",
+		"Type the name of a keys file",
+		"(one key per line), then Enter.",
+		"Empty line: back.",
+	})
+	if name == "" then (back or goMain)(); return end
+	run(name)
+end
+
+local function askKey(what, back)
+	local key = askText({
+		"NFT VAULT - " .. what,
+		"",
+		"Type a private key and press",
+		"Enter.",
+		TYPE_WARNING[1], TYPE_WARNING[2],
+		"Empty line: back.",
+	})
+	if key == "" then (back or goMain)(); return nil end
+	return key
+end
+
+-- CLAIM ONE: a key someone gave you becomes a new key only you know
+local function claimOne(back)
+	local key = askKey("CLAIM ONE KEY", back)
+	if not key then return end
+	if mineSet[key] then
+		show(messageScreen("CLAIM", ICON.WARN, CONFIG.WARN, "ALREADY YOURS",
+			{ { "THIS KEY IS IN", CONFIG.MUTED }, { "YOUR KEYS FILE", CONFIG.MUTED } }, back))
+		return
+	end
+	local ok, success, newKey, item = pcall(nft.claim, key)
+	if ok and success == true and type(newKey) == "string" then
+		local label = itemLabel(item)
+		addMine(newKey, label)
+		show(messageScreen("CLAIM", ICON.CHECK, CONFIG.GOOD, "CLAIMED",
+			{ { fit(shortName(label), 20), CONFIG.TEXT }, { "THE OLD KEY IS DEAD", CONFIG.MUTED } }, back))
+	else
+		show(messageScreen("CLAIM", ICON.CROSS, CONFIG.BAD, "CLAIM FAILED",
+			wrapWords(if ok then tostring(newKey or "unknown key") else "error", CONFIG.MUTED, 3), back))
+	end
+end
+
+-- REDEEM ONE: take out the item of a typed key straight away (no question, so a
+-- key can be used the moment you have it)
+local function redeemOne(back)
+	local key = askKey("REDEEM ONE KEY", back)
+	if not key then return end
+	local label = nameOf({ key = key })
+	local ok, success, why = pcall(nft.redeem, key)
+	if ok and success == true then
+		removeMine(key)
+		show(messageScreen("REDEEM", ICON.CHECK, CONFIG.GOOD, "REDEEMED",
+			{ { fit(shortName(label), 20), CONFIG.TEXT } }, back))
+	else
+		show(messageScreen("REDEEM", ICON.CROSS, CONFIG.BAD, "REDEEM FAILED",
+			wrapWords(if ok then tostring(why or "unknown key") else "error", CONFIG.MUTED, 3), back))
+	end
+end
+
+-- RENEW: claim each of your own keys, so they become new secret keys and the old
+-- ones (that someone may have seen) stop working
+local function renewAll(list)
+	clearBigIcons(); pillTo(nil, true); clearBody()
+	footHints = HINTS.stop; footNote = nil; drawFooter()
+	local good, bad, stopped = 0, 0, false
+	progress("RENEWING", 0, #list, 0, 0, "")
+	for i, e in ipairs(list) do
+		if stopped then break end
+		local label = nameOf(e)
+		local ok, success, newKey, item = pcall(nft.claim, e.key)
+		if ok and success == true and type(newKey) == "string" then
+			removeMine(e.key)
+			addMine(newKey, if item then itemLabel(item) else label)
+			good += 1
+		else
+			bad += 1
+			label = if ok then tostring(newKey or "failed") else "error"
+		end
+		progress("RENEWING", i, #list, good, bad, label)
+		wait(CONFIG.CLAIM_GAP)
+		if stopRequested() then stopped = true end
+	end
+	local icon, colour, heading
+	if bad == 0 and not stopped then icon, colour, heading = ICON.CHECK, CONFIG.GOOD, "RENEWED " .. good
+	elseif good == 0 then icon, colour, heading = ICON.CROSS, CONFIG.BAD, "NOTHING RENEWED"
+	else icon, colour, heading = ICON.WARN, CONFIG.WARN, "RENEWED " .. good .. ", FAILED " .. bad end
+	show(messageScreen("RENEW", icon, colour, heading, {
+		{ if stopped then "STOPPED EARLY" else "", CONFIG.WARN },
+		{ "OLD KEYS NO LONGER", CONFIG.MUTED }, { "WORK", CONFIG.MUTED } }, goMain))
+end
+
+local function askRenew(back)
+	if #mine == 0 then
+		show(messageScreen("RENEW", ICON.WARN, CONFIG.WARN, "NO KEYS YET", { { "NOTHING TO RENEW", CONFIG.MUTED } }, back))
+		return
+	end
+	local list = table.clone(mine)
+	show(messageScreen("RENEW", ICON.KEY, CONFIG.ACCENT,
+		"RENEW " .. #list .. " KEY" .. (if #list == 1 then "" else "S") .. "?",
+		{ { "OLD KEYS STOP", CONFIG.MUTED }, { "WORKING", CONFIG.MUTED } },
+		function() renewAll(list) end, back, "confirm"))
+end
+
+local claimMenu, lookupMenu
+local function backTo(m) return function() show(m) end end
+
+claimMenu = menuScreen("CLAIM", nil, function()
+	local back = backTo(claimMenu)
+	return {
+		{ label = "ONE KEY", icon = ICON.KEY, desc = { "CLAIM A KEY", "SOMEONE GAVE YOU" },
+			run = function() claimOne(back) end },
+		{ label = "KEYS FILE", icon = ICON.FILE, desc = { "CLAIM EVERY KEY IN", "A FILE YOU GOT" },
+			run = function() askFile("CLAIM FROM FILE", bulkClaim, back) end },
+		{ label = "RENEW MY KEYS", icon = ICON.SYNC, desc = { "NEW SECRET KEYS", "FOR ALL YOUR ITEMS" },
+			run = function() askRenew(back) end },
+		{ label = "BACK", icon = ICON.BACK, desc = { "BACK TO THE MENU" }, run = goMain },
+	}
+end, goMain)
+
+redeemMenu = menuScreen("REDEEM", nil, function()
+	local back = backTo(redeemMenu)
+	return {
+		{ label = "ONE KEY", icon = ICON.KEY, desc = { "TAKE OUT THE ITEM", "OF A KEY YOU TYPE" },
+			run = function() redeemOne(back) end },
+		{ label = "KEYS FILE", icon = ICON.FILE, desc = { "TAKE OUT EVERY KEY", "IN A FILE" },
+			run = function() askFile("REDEEM FROM FILE", askRedeem, back) end },
+		{ label = "ALL MY ITEMS", icon = ICON.UP, desc = { "TAKE OUT ALL ITEMS", "IN YOUR VAULT" },
+			run = function() askRedeem("") end },
+		{ label = "BACK", icon = ICON.BACK, desc = { "BACK TO THE MENU" }, run = goMain },
+	}
+end, goMain)
+
+lookupMenu = menuScreen("LOOK UP KEY", nil, function()
+	return {
+		{ label = "ITEM INFO", icon = ICON.INFO, desc = { "NAME, KIND, OWNER", "OF ANY KEY" },
+			run = function() fromKey("INFO") end },
+		{ label = "PUBLIC KEY", icon = ICON.EYE, desc = { "A KEY THAT IS SAFE", "TO SHARE" },
+			run = function() fromKey("PUBLIC KEY") end },
+		{ label = "BACK", icon = ICON.BACK, desc = { "BACK TO THE MENU" }, run = goMain },
+	}
+end, goMain)
+
+local function open(m) return function() m.sel, m.top = 1, 1; show(m) end end
+
+mainMenu = menuScreen("NFT VAULT", function() return tostring(#mine) end, function()
+	return {
+		{ label = "ITEMS", icon = ICON.BOX, run = open(itemsMenu) },
+		{ label = if listening then "LISTEN (ON)" else "LISTEN", icon = ICON.ANTENNA, run = function() show(listenScreen()) end },
+		{ label = "CLAIM", icon = ICON.DOWN, run = open(claimMenu) },
+		{ label = "REDEEM", icon = ICON.UP, run = open(redeemMenu) },
+		{ label = "LOOK UP KEY", icon = ICON.INFO, run = open(lookupMenu) },
+		{ label = "SYNC VAULT", icon = ICON.SYNC, run = syncVault },
+		{ label = "QUIT", icon = ICON.POWER, colour = CONFIG.BAD, run = function() running = false end },
+	}
+end, nil, "top")
+
+------------------------------------------------------------------------
+-- MAIN
+------------------------------------------------------------------------
+local function main()
+	render.text = false
+	render.graphics = true
+	render.graphicsbg = CONFIG.BG
+	FB.init(CLEAR)
+	makePill()
+	show(mainMenu)
+
+	local okHeld, held = pcall(nft.held)
+	if okHeld and type(held) == "table" then
+		local missing = 0
+		for _, h in ipairs(held) do
+			if type(h) == "table" and type(h.id) == "string" and not mineSet[h.id] then missing += 1 end
+		end
+		if missing > 0 then notify(missing .. " UNSAVED: SYNC", CONFIG.WARN, ICON.WARN) end
+	end
+	FB.present()
+
+	-- build the letters' pictures in the background, a few per frame
+	task.spawn(function()
+		local C = CONFIG
+		local AZ = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		local jobs = {
+			{ AZ, C.TEXT, C.HEAD },
+			{ AZ .. "().-%:", C.TEXT, CLEAR },
+			{ AZ .. "\1\2\3\4\5\6\7\8\9\16\17\18\19\20", C.MUTED, CLEAR },
+			{ "\1\2\3\4\5\6\7\8\10\11\12\13", C.TEXT, CLEAR },
+			{ "\16\17\18", C.ACCENT, CLEAR },
+			{ AZ .. ".-_", C.TEXT, C.SURF },
+			{ AZ, C.MUTED, C.SURF },
+			{ AZ, C.KEY, C.SURF },
+			{ AZ .. ":\13", C.GOOD, CLEAR },
+			{ "0123456789%", C.ACCENT, C.SURF },
+			{ "0123456789\13", C.GOOD, C.SURF },
+			{ "0123456789\14", C.MUTED, C.SURF },
+			{ "0123456789\14", C.BAD, C.SURF },
+			{ "\10\11\12", C.MUTED, C.SURF },
+			{ "\14\15", C.BAD, CLEAR },
+			{ "STORED!", C.GOOD, CLEAR },
+			{ "STORED THIS TIME:0123456789", C.ACCENT, CLEAR },
+			{ "\21", C.MUTED, CLEAR },
+			{ "\21", C.TEXT, CLEAR },
+		}
+		for _, j in ipairs(jobs) do
+			local chars = j[1]
+			for k = 1, #chars do
+				FB.glyph(chars:sub(k, k), j[2], j[3])
+				if k % 2 == 0 then wait() end
+			end
+		end
+	end)
+
+	while running do
+		wait()
+		animatePill()
+		local now = os.clock()
+		if newItem then
+			if screen.onItem then
+				screen.onItem(newItem)
+			else -- listening could not be stopped: still stored, and said so
+				notify("STORED " .. newItem, CONFIG.GOOD, ICON.CHECK)
+				sfx("stored")
+				if screen == mainMenu or screen == itemsMenu then screen.refresh() end
+			end
+			newItem = nil
+		end
+		if screen.tick then screen.tick(now) end
+		if footNote and os.clock() > footUntil then
+			footNote = nil
+			drawFooter()
+		end
+		local a = table.remove(actions, 1)
+		if a then screen.on(a) end
+		FB.present()
+	end
+end
+
+local ok, err = pcall(main)
+stopListening()
+for ch = 1, 5 do sound.Play(ch) end
+clearBigIcons()
+FB.destroy()
+for _, b in ipairs(spriteBits) do pcall(function() b:Destroy() end) end
+render.graphics = true
+render.text = true
+if not ok then print("NFT vault crashed: " .. tostring(err)) end
+print("NFT vault closed; " .. #mine .. " key(s) in " .. CONFIG.KEYS_FILE)
+stop()
