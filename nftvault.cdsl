@@ -8,12 +8,12 @@
   CONTROLS   Up/Down or W/S (or joystick)  move
              Enter / Space (or A)          choose
              Escape / Backspace (or B)     back, or stop a bulk job
-  Menu: ITEMS        your items: info, public key, take one out
+  Menu: ITEMS        your items: open one to see its info and public key, or redeem it
         LISTEN       turn items dropped in the hopper into keys
         CLAIM        make keys someone gave you yours: one key, a keys file, or
                      renew all your own keys (new secret keys, old ones stop working)
         REDEEM       take items out: one key, a keys file, or everything you own
-        LOOK UP KEY  info or public key of any key
+        LOOK UP KEY  the info and public key of any key
         SYNC VAULT   add vault items missing from your keys file, and move keys
                      that are no longer in your vault to OLD_FILE
   File names and keys are typed in the terminal; the terminal is wiped right after.
@@ -511,6 +511,7 @@ local HINTS = {
 	back = { { ICON.ENTER, "OK" }, { ICON.BACK, "BACK" } },
 	confirm = { { ICON.ENTER, "YES" }, { ICON.BACK, "NO" } },
 	stop = { { ICON.BACK, "STOP" } },
+	item = { { ICON.ENTER, "REDEEM" }, { ICON.BACK, "BACK" } },
 	listen = { { ICON.BACK, "STOP LISTENING" } },
 }
 local function drawFooter()
@@ -783,8 +784,8 @@ end
 
 -- a card of label/value lines; lines = { { text, colour } }, scrollable
 local CARD_LINES = 7
-local function cardScreen(title, lines, onBack)
-	local s = { top = 1, hints = if #lines > CARD_LINES then "page" else "back" }
+local function cardScreen(title, lines, onBack, onOk, hints)
+	local s = { top = 1, hints = hints or (if #lines > CARD_LINES then "page" else "back") }
 	function s.draw()
 		drawHeader(title, nil)
 		card(1, 18, 14, 54, CONFIG.SURF)
@@ -798,6 +799,7 @@ local function cardScreen(title, lines, onBack)
 		end
 	end
 	function s.on(a)
+		if a == "ok" and onOk then sfx("ok"); onOk(); return end
 		if a == "back" or a == "ok" then sfx("back"); onBack(); return end
 		local top = s.top
 		if a == "up" and s.top > 1 then s.top -= 1 end
@@ -838,40 +840,62 @@ local function wrapInto(lines, value, colour, width)
 	for k = 1, #value, width do lines[#lines + 1] = { value:sub(k, k + width - 1), colour } end
 end
 
-local function infoLines(key, privateKey)
+-- a unix time as "30 NOV 2026" and "17:28 UTC" (days-to-date maths, no os.date needed)
+local MONTHS = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" }
+local function dateLines(t)
+	t = math.floor(t)
+	local z = t // 86400 + 719468
+	local era = z // 146097
+	local doe = z - era * 146097
+	local yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+	local doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+	local mp = (5 * doy + 2) // 153
+	local day = doy - (153 * mp + 2) // 5 + 1
+	local month = if mp < 10 then mp + 3 else mp - 9
+	local year = yoe + era * 400 + (if month <= 2 then 1 else 0)
+	local secs = t % 86400
+	return day .. " " .. MONTHS[month] .. " " .. year,
+		string.format("%02d:%02d UTC", secs // 3600, secs % 3600 // 60)
+end
+
+-- the item's info card. The card's own fields first, in a fixed order; its public
+-- key once, at the end (nft.info already has it as `public`)
+local LABELS = { name = "NAME", kind = "KIND", minter = "MINTED BY", holder = "HOLDER",
+	minted = "MINTED", public = "PUBLIC KEY" }
+local function infoLines(key, nameInHeader)
 	local ok, info = pcall(nft.info, key)
 	if not ok or type(info) ~= "table" then return nil end
 	local lines = {}
-	local shown = {}
+	local function label(k) lines[#lines + 1] = { LABELS[k] or tostring(k):upper(), CONFIG.MUTED } end
 	local function field(k, v)
-		lines[#lines + 1] = { k:upper(), CONFIG.MUTED }
-		wrapInto(lines, v, CONFIG.TEXT, 16)
-	end
-	for _, k in ipairs({ "name", "kind", "minter", "holder" }) do
-		if info[k] ~= nil then field(k, info[k]); shown[k] = true end
-	end
-	for k, v in pairs(info) do -- any other fields the card gives
-		if not shown[k] and type(v) ~= "table" and type(v) ~= "function" then field(tostring(k), v) end
-	end
-	if privateKey then
-		local okp, pub = pcall(nft.public, key)
-		if okp and type(pub) == "string" then
-			lines[#lines + 1] = { "PUBLIC KEY", CONFIG.MUTED }
-			wrapInto(lines, pub, CONFIG.KEY, 16)
+		label(k)
+		if type(v) == "boolean" then
+			lines[#lines + 1] = { if v then "YES" else "NO", CONFIG.TEXT }
+		elseif k == "minted" and type(v) == "number" and v > 1e9 then
+			local d, h = dateLines(v)
+			lines[#lines + 1] = { d, CONFIG.TEXT }
+			lines[#lines + 1] = { h, CONFIG.TEXT }
+		else
+			wrapInto(lines, v, CONFIG.TEXT, 16)
 		end
 	end
-	return lines
-end
-
-local function publicLines(key)
-	local ok, pub = pcall(nft.public, key)
-	if not ok or type(pub) ~= "string" then return nil end
-	print("public key: " .. pub) -- safe to share; stays in the terminal for copying
-	local lines = { { ICON.EYE .. " SAFE TO SHARE", CONFIG.GOOD } }
-	wrapInto(lines, pub, CONFIG.KEY, 16)
-	lines[#lines + 1] = { "", CONFIG.TEXT }
-	lines[#lines + 1] = { "ALSO PRINTED IN", CONFIG.MUTED }
-	lines[#lines + 1] = { "THE TERMINAL", CONFIG.MUTED }
+	local shown = { public = true, name = nameInHeader }
+	for _, k in ipairs({ "name", "kind", "minter", "holder", "minted" }) do
+		if info[k] ~= nil and not shown[k] then field(k, info[k]); shown[k] = true end
+	end
+	for k, v in pairs(info) do -- any other fields the card gives
+		if not shown[k] and type(v) ~= "table" and type(v) ~= "function" then field(k, v) end
+	end
+	local pub = info.public
+	if type(pub) ~= "string" then
+		local okp, p = pcall(nft.public, key)
+		pub = if okp and type(p) == "string" then p else nil
+	end
+	if pub then
+		label("public")
+		wrapInto(lines, pub, CONFIG.KEY, 16)
+		print("public key of " .. tostring(info.name or "item") .. ": " .. pub) -- safe to share; copy it from the terminal
+	end
 	return lines
 end
 
@@ -1068,27 +1092,21 @@ end
 ------------------------------------------------------------------------
 -- MENUS
 ------------------------------------------------------------------------
-local function itemMenu(entry)
+-- an item: its info card straight away; Enter redeems it (after a question)
+local function itemPage(entry)
 	local label = nameOf(entry)
 	local s
 	local function back() show(s) end
-	s = menuScreen(shortName(label), nil, function()
-		return {
-			{ label = "INFO", icon = ICON.INFO, run = function()
-				local lines = infoLines(entry.key, true)
-				if lines then show(cardScreen("INFO", lines, back)) else unknownKey("INFO", back) end
-			end },
-			{ label = "PUBLIC KEY", icon = ICON.EYE, run = function()
-				local lines = publicLines(entry.key)
-				if lines then show(cardScreen("PUBLIC KEY", lines, back)) else unknownKey("PUBLIC KEY", back) end
-			end },
-			{ label = "REDEEM", icon = ICON.UP, colour = CONFIG.WARN, run = function()
-				show(messageScreen("REDEEM", ICON.UP, CONFIG.ACCENT, "TAKE THIS OUT?", { { fit(label, 20), CONFIG.TEXT } },
-					function() bulkRedeem(CONFIG.KEYS_FILE, { entry }, true) end, back, "confirm"))
-			end },
-			{ label = "BACK", icon = ICON.BACK, run = function() show(itemsMenu) end },
-		}
-	end, function() show(itemsMenu) end)
+	local function toList() show(itemsMenu) end
+	local lines = infoLines(entry.key, true) -- the name is in the header already
+	if not lines then
+		return messageScreen("ITEM", ICON.CROSS, CONFIG.BAD, "UNKNOWN KEY", {
+			{ "SOMEONE MAY HAVE", CONFIG.MUTED }, { "USED IT: TRY SYNC", CONFIG.MUTED } }, toList)
+	end
+	s = cardScreen(shortName(label), lines, toList, function()
+		show(messageScreen("REDEEM", ICON.UP, CONFIG.ACCENT, "TAKE THIS OUT?", { { fit(shortName(label), 20), CONFIG.TEXT } },
+			function() bulkRedeem(CONFIG.KEYS_FILE, { entry }, true) end, back, "confirm"))
+	end, "item")
 	return s
 end
 
@@ -1096,7 +1114,7 @@ itemsMenu = menuScreen("ITEMS", function() return tostring(#mine) end, function(
 	local c = {}
 	for _, e in ipairs(mine) do
 		local label = nameOf(e)
-		c[#c + 1] = { label = label:gsub("%s*%(.-%)$", ""), icon = itemIcon(label), run = function() show(itemMenu(e)) end }
+		c[#c + 1] = { label = label:gsub("%s*%(.-%)$", ""), icon = itemIcon(label), run = function() show(itemPage(e)) end }
 	end
 	return c
 end, goMain)
@@ -1213,18 +1231,18 @@ local function listenScreen()
 	return s
 end
 
-local function fromKey(what)
+local function lookUp()
 	local key = askText({
-		"NFT VAULT - " .. what,
+		"NFT VAULT - LOOK UP KEY",
 		"",
-		if what == "INFO" then "Type a private or public key" else "Type a private key",
+		"Type a private or public key",
 		"and press Enter.",
 		TYPE_WARNING[1], TYPE_WARNING[2],
 		"Empty line: back.",
 	})
 	if key == "" then goMain(); return end
-	local lines = if what == "INFO" then infoLines(key, mineSet[key] == true) else publicLines(key)
-	if lines then show(cardScreen(what, lines, goMain)) else unknownKey(what, goMain) end
+	local lines = infoLines(key)
+	if lines then show(cardScreen("KEY INFO", lines, goMain)) else unknownKey("LOOK UP KEY", goMain) end
 end
 
 local function askFile(what, run, back)
@@ -1334,7 +1352,7 @@ local function askRenew(back)
 		function() renewAll(list) end, back, "confirm"))
 end
 
-local claimMenu, lookupMenu
+local claimMenu
 local function backTo(m) return function() show(m) end end
 
 claimMenu = menuScreen("CLAIM", nil, function()
@@ -1363,16 +1381,6 @@ redeemMenu = menuScreen("REDEEM", nil, function()
 	}
 end, goMain)
 
-lookupMenu = menuScreen("LOOK UP KEY", nil, function()
-	return {
-		{ label = "ITEM INFO", icon = ICON.INFO, desc = { "NAME, KIND, OWNER", "OF ANY KEY" },
-			run = function() fromKey("INFO") end },
-		{ label = "PUBLIC KEY", icon = ICON.EYE, desc = { "A KEY THAT IS SAFE", "TO SHARE" },
-			run = function() fromKey("PUBLIC KEY") end },
-		{ label = "BACK", icon = ICON.BACK, desc = { "BACK TO THE MENU" }, run = goMain },
-	}
-end, goMain)
-
 local function open(m) return function() m.sel, m.top = 1, 1; show(m) end end
 
 mainMenu = menuScreen("NFT VAULT", function() return tostring(#mine) end, function()
@@ -1381,7 +1389,7 @@ mainMenu = menuScreen("NFT VAULT", function() return tostring(#mine) end, functi
 		{ label = if listening then "LISTEN (ON)" else "LISTEN", icon = ICON.ANTENNA, run = function() show(listenScreen()) end },
 		{ label = "CLAIM", icon = ICON.DOWN, run = open(claimMenu) },
 		{ label = "REDEEM", icon = ICON.UP, run = open(redeemMenu) },
-		{ label = "LOOK UP KEY", icon = ICON.INFO, run = open(lookupMenu) },
+		{ label = "LOOK UP KEY", icon = ICON.INFO, run = lookUp },
 		{ label = "SYNC VAULT", icon = ICON.SYNC, run = syncVault },
 		{ label = "QUIT", icon = ICON.POWER, colour = CONFIG.BAD, run = function() running = false end },
 	}
