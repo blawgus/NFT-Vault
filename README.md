@@ -28,11 +28,11 @@ Whenever you have to type a key or a file name, the program switches to the term
 
 | Menu | What it is for |
 |---|---|
-| **Items** | The items in your keys file. For each one: its info, its public key (safe to share), or redeem it. |
+| **Items** | The items in your keys file. Open one to see its info (kind, when it was minted, its public key, which is safe to share) and press Enter to redeem it. |
 | **Listen** | While this screen is open, every item dropped in the hopper becomes a key and is saved straight away. |
 | **Claim** | **One key**: make a key someone gave you yours. **Keys file**: claim every key in a file you were given. **Renew my keys**: give all your own items new secret keys; the old keys stop working. |
 | **Redeem** | Take items out. **One key**: a key you type. **Keys file**: every key in a file. **All my items**: everything in your keys file. |
-| **Look up key** | The info or the public key of any key. |
+| **Look up key** | Type any private or public key to see its info and public key. |
 | **Sync vault** | Makes your keys file match your vault. See below. |
 
 **Claiming vs. redeeming:** claiming swaps a key you were given for a new secret one that only you know, and the item stays in the vault. Redeeming takes the item out of the vault.
